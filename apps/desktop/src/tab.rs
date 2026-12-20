@@ -34,6 +34,8 @@ pub fn new_view(theme: PageTheme) -> View {
 pub struct Tab {
     pub id: u64,
     pub path: PathBuf,
+    /// The tab group it belongs to (`App::tab_groups`), if any.
+    pub group: Option<u64>,
     pub title: String,
     pub doc: Option<Document>,
     pub error: Option<String>,
@@ -45,6 +47,9 @@ pub struct Tab {
     pub hints: Option<(bool, bool)>,
     pub search: Search,
     pub outline: Vec<OutlineRow>,
+    /// Whether the document's outline has been read (empty before this means still loading, not
+    /// confirmed absent).
+    pub outline_loaded: bool,
     /// The sidebar's folding and filter of `outline`.
     pub ov: crate::outline::View,
     /// The sidebar's Layers panel: the document's layers as rows, and their folding.
@@ -81,6 +86,7 @@ impl Tab {
         Self {
             id,
             path,
+            group: None,
             title,
             doc: None,
             error: None,
@@ -89,6 +95,7 @@ impl Tab {
             hints: None,
             search: Search::default(),
             outline: Vec::new(),
+            outline_loaded: false,
             ov: Default::default(),
             layers_ui: Default::default(),
             opened_at: Instant::now(),

@@ -29,7 +29,7 @@ use hayro_syntax::object::Name;
 use hayro_syntax::object::dict::keys::SUBTYPE;
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Dict, Stream};
-use kurbo::{BezPath, Vec2};
+use kurbo::{Affine, BezPath, Vec2};
 use outline::OutlineFont;
 use program::FontProgram;
 use rustc_hash::FxHashMap;
@@ -142,14 +142,14 @@ impl<'a> Font<'a> {
         FontGlyph::Outline(OutlineGlyph::new(font, glyph, char_code))
     }
 
-    /// Return the horizontal scale factor that stretches a glyph to the width the PDF
-    /// font expects for it.
-    pub fn glyph_stretch(&self, glyph: GlyphId, code: u32) -> f64 {
+    /// Patched: return the transform that fits a substitute's glyph to the width the PDF font
+    /// gives it (`glyph_fit`), identity for a font's own glyphs.
+    pub fn glyph_fit(&self, glyph: GlyphId, code: u32) -> Affine {
         match &self.0 {
-            FontType::Type1(t) => t.glyph_stretch(glyph, code as u8),
-            FontType::TrueType(t) => t.glyph_stretch(glyph, code as u8),
-            FontType::Type0(t) => t.glyph_stretch(glyph, code),
-            FontType::Type3(_) => 1.0,
+            FontType::Type1(t) => t.glyph_fit(glyph, code as u8),
+            FontType::TrueType(t) => t.glyph_fit(glyph, code as u8),
+            FontType::Type0(t) => t.glyph_fit(glyph, code),
+            FontType::Type3(_) => Affine::IDENTITY,
         }
     }
 
@@ -323,7 +323,7 @@ pub struct OutlineGlyph {
     font: OutlineFont,
     char_code: u32,
     /// Patched: the glyph turned in vertical text (`Type0Font::turn`).
-    turn: Option<kurbo::Affine>,
+    turn: Option<Affine>,
 }
 
 impl OutlineGlyph {
@@ -389,6 +389,19 @@ impl OutlineGlyph {
     /// this glyph before drawing the next one.
     pub fn advance_width(&self) -> Option<f32> {
         self.font.glyph_advance_width(self.char_code)
+    }
+
+    /// Patched: in vertical text, where the glyph's vertical origin is in its own space and how
+    /// far it moves down a column, from its font's `/W2` or `/DW2` (half its width and 880 up,
+    /// 1000 by default); `None` in horizontal text. Its cell along the column.
+    pub fn vertical_metrics(&self) -> Option<(Vec2, f32)> {
+        self.font.vertical_metrics(self.char_code)
+    }
+
+    /// Patched: how the glyph is fitted to its width in the PDF (`Font::glyph_fit`), the last
+    /// step of its transform: the glyph's cell, `0..advance_width`, is the transform without it.
+    pub fn fit(&self) -> Affine {
+        self.font.glyph_fit(self.id, self.char_code)
     }
 
     fn new(font: OutlineFont, id: GlyphId, char_code: u32) -> Self {
@@ -690,11 +703,18 @@ bitflags! {
     }
 }
 
-pub(crate) fn stretch_factor(expected_width: f32, actual_width: f32) -> f64 {
-    if actual_width != 0.0 && actual_width != expected_width {
-        f64::from(expected_width / actual_width)
+/// Patched: fit a substitute's glyph, `actual_width` wide, to the `expected_width` the PDF gives
+/// it (both in 1000 units per em). A glyph wider than its cell is condensed into it, so it overlaps
+/// nothing; a narrower one is centred in it and never widened, as pdf.js and PDFium draw them:
+/// widening only a glyph's width thickens its stems (Helvetica-Bold's `/`, 278 units, stretched
+/// to Verdana-Bold's 689 was a slab 2.5 times as thick).
+pub(crate) fn glyph_fit(expected_width: f32, actual_width: f32) -> Affine {
+    if actual_width == 0.0 || actual_width == expected_width {
+        Affine::IDENTITY
+    } else if expected_width < actual_width {
+        Affine::scale_non_uniform(f64::from(expected_width / actual_width), 1.0)
     } else {
-        1.0
+        Affine::translate((f64::from(expected_width - actual_width) / 2.0, 0.0))
     }
 }
 
@@ -809,6 +829,35 @@ pub(crate) fn read_to_unicode(dict: &Dict<'_>, cmap_resolver: &CMapResolverFn) -
             let cmap_resolver = cmap_resolver.clone();
             CMap::parse(&data, move |name| (cmap_resolver)(name))
         })
+}
+
+/// Patched: what a `ToUnicode` map says `code` shows, as an override of the font's other
+/// sources, which are asked for what it leaves out: its `bfchar`/`bfrange` string, else, in one
+/// that maps codes to CIDs instead (`/ToUnicode /Identity-H`, pdf.js's issue11915.pdf), the CID
+/// as the character, as a substitute's glyph is picked through it (`Type0Font::map_via_unicode`).
+/// U+0000 says nothing: a writer's placeholder.
+pub(crate) fn to_unicode_lookup(to_unicode: &CMap, code: u32) -> Option<BfString> {
+    to_unicode
+        .lookup_bf_string(code)
+        .or_else(|| {
+            (1..=4)
+                .find_map(|len| to_unicode.lookup_cid_code(code, len))
+                .and_then(char::from_u32)
+                .map(BfString::Char)
+        })
+        .filter(|s| *s != BfString::Char('\0'))
+}
+
+/// Patched: the character of glyph `glyph` of a TrueType font in the standard Macintosh glyph
+/// order (the 258 names of a format 1 `post` table), which Arial, Times New Roman and their
+/// peers keep: a non-embedded CID TrueType font's codes are often its glyph IDs (pdf.js's
+/// issue4722.pdf: `0x27` is `D`), as Ghostscript reads them.
+pub(crate) fn mac_glyph_char(glyph: u32) -> Option<char> {
+    let name = skrifa::raw::tables::post::DEFAULT_GLYPH_NAMES.get(usize::try_from(glyph).ok()?)?;
+    match glyph_name_to_unicode(name, false)? {
+        BfString::Char(c) if !c.is_control() => Some(c),
+        _ => None,
+    }
 }
 
 // When mapping to glyphs, some fonts might only have a glyph for the "normalized"

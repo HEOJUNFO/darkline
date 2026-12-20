@@ -45,8 +45,17 @@ impl OutlineFont {
     pub(crate) fn hides_notdef(&self) -> bool {
         match self {
             Self::Type1(t) => t.is_standard(),
-            Self::TrueType(t) => t.is_standard(),
+            Self::TrueType(t) => t.hides_notdef(),
             Self::Type0(_) => false,
+        }
+    }
+
+    /// Patched: how a substitute's glyph is fitted to its width in the PDF (`Font::glyph_fit`).
+    pub(crate) fn glyph_fit(&self, glyph: crate::GlyphId, char_code: u32) -> kurbo::Affine {
+        match self {
+            Self::Type1(t) => t.glyph_fit(glyph, char_code as u8),
+            Self::TrueType(t) => t.glyph_fit(glyph, char_code as u8),
+            Self::Type0(t) => t.glyph_fit(glyph, char_code),
         }
     }
 
@@ -72,6 +81,17 @@ impl OutlineFont {
             Self::Type1(t) => t.glyph_width(char_code as u8),
             Self::TrueType(t) => Some(t.glyph_width(char_code as u8)),
             Self::Type0(t) => Some(t.code_advance(char_code).x as f32),
+        }
+    }
+
+    /// Patched: the vertical origin and advance of a glyph set in a vertical CMap.
+    pub(crate) fn vertical_metrics(&self, char_code: u32) -> Option<(kurbo::Vec2, f32)> {
+        match self {
+            Self::Type0(t) if !t.is_horizontal() => Some((
+                -t.origin_displacement(char_code),
+                -t.code_advance(char_code).y as f32,
+            )),
+            _ => None,
         }
     }
 
